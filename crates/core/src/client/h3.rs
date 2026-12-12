@@ -999,6 +999,8 @@ async fn connect_h3(
                 zero_rtt,
                 drive(driver),
                 setup,
+                target.host.to_string(),
+                target.port,
                 state,
                 broken,
             ));
@@ -1012,6 +1014,7 @@ async fn connect_h3(
                     let message = format!("QUIC connection failed: {e}");
                     Error::Quic(message, crate::error::boxed(e))
                 })?;
+            setup.remember_rtt(target.host, target.port, Some(connection.rtt()));
             let quic = h3_quinn::Connection::new(connection.clone());
             let (driver, sender) = h3_session(&setup, quic, None).await?;
             drive(driver);
@@ -1035,12 +1038,15 @@ async fn server_settings(sender: &H3Sender) {
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn settle_early_data(
     conn: Weak<H3Shared>,
     connection: quinn::Connection,
     zero_rtt: h3_quinn::ZeroRtt,
     driver: JoinHandle<()>,
     setup: Arc<QuicSetup>,
+    host: String,
+    port: u16,
     state: watch::Sender<Early>,
     broken: impl FnOnce(),
 ) {
@@ -1058,6 +1064,7 @@ async fn settle_early_data(
         }
         _ => return fail(&connection),
     };
+    setup.remember_rtt(&host, port, Some(connection.rtt()));
     if !accepted {
         let _ = driver.await;
         let quic = h3_quinn::Connection::new(connection.clone());

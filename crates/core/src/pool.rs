@@ -289,22 +289,17 @@ impl ConnectionPool {
         crate::util::lock_recover(&self.multiplexed).contains_key(key)
     }
 
-    pub async fn h1_slot(
-        &self,
-        key: &PoolKey,
-        limit: usize,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let semaphore = {
-            let mut slots = crate::util::lock_recover(&self.h1_slots);
-            if slots.len() >= MAX_IDLE_H1_SLOT_KEYS {
-                slots.retain(|_, slots| Arc::strong_count(slots) > 1);
-            }
-            slots
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
-                .clone()
-        };
-        semaphore.acquire_owned().await.ok()
+    pub fn h1_slots(&self, key: &PoolKey, limit: usize) -> Arc<tokio::sync::Semaphore> {
+        let mut slots = crate::util::lock_recover(&self.h1_slots);
+        if let Some(existing) = slots.get(key) {
+            return existing.clone();
+        }
+        if slots.len() >= MAX_IDLE_H1_SLOT_KEYS {
+            slots.retain(|_, slots| Arc::strong_count(slots) > 1);
+        }
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
+        slots.insert(key.clone(), semaphore.clone());
+        semaphore
     }
 
     pub async fn connect_gate(&self, key: &PoolKey) -> Option<OwnedMutexGuard<()>> {

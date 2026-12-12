@@ -210,7 +210,7 @@ impl QuicSetup {
     pub(crate) fn remember_rtt(&self, host: &str, port: u16, rtt: Option<Duration>) {
         let mut rtts = crate::util::lock_recover(&self.server_rtts);
         let key = (host.to_string(), port);
-        match rtt {
+        match rtt.filter(|rtt| !rtt.is_zero()) {
             Some(rtt) => {
                 if rtts.len() >= SESSION_CACHE_SIZE && !rtts.contains_key(&key) {
                     rtts.clear();

@@ -101,6 +101,8 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Phase {
+    /// Waiting for a local HTTP/1 stream slot. No connection attempt was made.
+    Pool,
     /// Nothing was sent: resolving the host, connecting, the TLS handshake or a proxy's CONNECT
     /// failed. Sending the request again cannot repeat it.
     Connect,
@@ -111,9 +113,10 @@ pub enum Phase {
 }
 
 impl Phase {
-    /// `"connect"`, `"request"` or `"body"`, as the bindings report it.
+    /// `"pool"`, `"connect"`, `"request"` or `"body"`, as the bindings report it.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Pool => "pool",
             Self::Connect => "connect",
             Self::Request => "request",
             Self::Body => "body",

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http::{Method, Uri};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::error::{Error, Phase};
@@ -430,7 +430,7 @@ impl super::Client {
         options: RequestOptions,
         source: HeaderSource,
     ) -> Result<HttpResponse, Error> {
-        let (parts, final_url, raw, redirect) =
+        let (parts, final_url, raw, redirect, _) =
             self.run(method, url, body, &options, source, true).await?;
         let raw = raw.unwrap_or_default();
         self.track_bytes(0, raw.len() as u64);
@@ -464,8 +464,8 @@ impl super::Client {
 
     /// Send a request and return as soon as the response head arrives; the body is read with
     /// [`StreamingResponse::next_chunk`]. Redirects and retries work as for [`send`](Self::send);
-    /// the timeout covers everything up to the head, then each body-chunk wait. Fails as
-    /// [`send`](Self::send) does, up to the response head.
+    /// the timeout covers everything up to the head, then each body-chunk wait. Buffering with
+    /// [`StreamingResponse::collect_body`] instead uses the original request deadline.
     pub async fn send_streaming(
         &self,
         method: Method,
@@ -485,12 +485,13 @@ impl super::Client {
         options: RequestOptions,
         source: HeaderSource,
     ) -> Result<StreamingResponse, Error> {
-        let (parts, final_url, _, redirect) =
+        let (parts, final_url, _, redirect, deadline) =
             self.run(method, url, body, &options, source, false).await?;
         let mut response = StreamingResponse::new(
             parts,
             final_url.to_string(),
             self.effective_timeout(&options),
+            deadline,
             self.total_bytes_received.clone(),
             self.max_response_body,
         );
@@ -510,7 +511,16 @@ impl super::Client {
         options: &RequestOptions,
         source: HeaderSource,
         collect: bool,
-    ) -> Result<(ResponseParts, Uri, Option<Vec<u8>>, Option<Redirect>), Error> {
+    ) -> Result<
+        (
+            ResponseParts,
+            Uri,
+            Option<Vec<u8>>,
+            Option<Redirect>,
+            Instant,
+        ),
+        Error,
+    > {
         let url = parse_url(url)?;
         validate_headers(&options.headers)?;
         let proxy_override = options
@@ -566,7 +576,7 @@ impl super::Client {
 
             match attempt {
                 Ok(HopOutcome::Final(parts, body, redirect)) => {
-                    return Ok((parts, hop.url, body, redirect));
+                    return Ok((parts, hop.url, body, redirect, deadline));
                 }
                 Ok(HopOutcome::Restart(parts, origin)) => {
                     restarted.insert(origin);
@@ -585,8 +595,10 @@ impl super::Client {
                     hop.redirect(status, next, sent, headers::Family::of(&self.profile))?;
                 }
                 Err(e) => {
-                    let retry =
-                        retries_left > 0 && e.error().is_retryable() && Self::may_resend(&e, &hop);
+                    let retry = retries_left > 0
+                        && e.error().phase() != Some(Phase::Pool)
+                        && e.error().is_retryable()
+                        && Self::may_resend(&e, &hop);
                     if !retry {
                         return Err(e.into_phased_error());
                     }
@@ -769,10 +781,12 @@ impl super::Client {
                 return Ok(parts);
             }
         }
-        loop {
-            let slot = self.h1_slot(key).await;
+        // On an idle-pool miss, carry the permit into the dial. Dropping it
+        // and queuing again would send the front waiter to the back.
+        let mut opening_slot = loop {
+            let slot = self.h1_slot(key).await?;
             let Some((mut conn, info)) = self.pool.take_h1(key) else {
-                break;
+                break slot;
             };
             if !is_idle_and_open(&mut conn) {
                 continue;
@@ -805,10 +819,10 @@ impl super::Client {
                 Err(e @ ExchangeError::NotSent(_)) => Self::retry_decision(e, out.hop)?,
                 Err(e) => {
                     Self::retry_decision(e, out.hop)?;
-                    break;
+                    break None;
                 }
             }
-        }
+        };
 
         let mut reuse = true;
         loop {
@@ -824,7 +838,9 @@ impl super::Client {
                     }
                 }
             }
-            return self.exchange_on_new_connection(out, proxy, key, gate).await;
+            return self
+                .exchange_on_new_connection(out, proxy, key, gate, opening_slot.take())
+                .await;
         }
     }
 
@@ -892,17 +908,33 @@ impl super::Client {
         }
     }
 
-    async fn h1_slot(&self, key: &PoolKey) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let limit = match headers::Family::of(&self.profile) {
-            headers::Family::Chromium | headers::Family::Firefox | headers::Family::Safari => {
-                H1_CONNECTIONS_PER_HOST
-            }
-            _ => return None,
-        };
+    async fn h1_slot(&self, key: &PoolKey) -> Result<Option<OwnedSemaphorePermit>, ExchangeError> {
         if self.pool.is_multiplexed(key) {
-            return None;
+            return Ok(None);
         }
-        self.pool.h1_slot(key, limit).await
+        let Some(limits) = self.http1_limits else {
+            return match headers::Family::of(&self.profile) {
+                headers::Family::Chromium | headers::Family::Firefox | headers::Family::Safari => {
+                    let slots = self.pool.h1_slots(key, H1_CONNECTIONS_PER_HOST);
+                    Ok(slots.acquire_owned().await.ok())
+                }
+                _ => Ok(None),
+            };
+        };
+        let limit = limits.max_per_origin.clamp(1, Semaphore::MAX_PERMITS);
+        let slots = self.pool.h1_slots(key, limit);
+        if let Ok(slot) = slots.clone().try_acquire_owned() {
+            return Ok(Some(slot));
+        }
+        let queued = Instant::now();
+        let slot = tokio::time::timeout(limits.queue_timeout, slots.acquire_owned()).await;
+        if let Some(on_wait) = limits.on_wait {
+            on_wait(queued.elapsed());
+        }
+        match slot {
+            Ok(Ok(slot)) => Ok(Some(slot)),
+            _ => Err(ExchangeError::NotSent(Error::Timeout.in_phase(Phase::Pool))),
+        }
     }
 
     fn may_resend(e: &ExchangeError, hop: &Hop) -> bool {
@@ -928,6 +960,7 @@ impl super::Client {
         proxy: Option<&ProxyConfig>,
         key: &PoolKey,
         gate: Option<OwnedMutexGuard<()>>,
+        mut opening_slot: Option<OwnedSemaphorePermit>,
     ) -> Result<ResponseParts, ExchangeError> {
         let hop = out.hop;
         let h3_eligible = Self::h3_eligible(key, proxy);
@@ -956,9 +989,12 @@ impl super::Client {
 
         let parts = loop {
             let slot = if direct_quic {
+                drop(opening_slot.take());
                 None
+            } else if opening_slot.is_some() {
+                opening_slot.take()
             } else {
-                self.h1_slot(key).await
+                self.h1_slot(key).await?
             };
             let fresh = match h3_port {
                 Some(h3_port) if direct_quic => self.connect_direct_quic(key, h3_port, proxy).await,

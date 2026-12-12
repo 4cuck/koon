@@ -97,6 +97,16 @@ pub use execute::Redirect;
 
 const NO_TIMEOUT: Duration = Duration::from_secs(315_360_000);
 
+/// Optional HTTP/1 limits for a server relaying many independent visitors'
+/// streams. Without an override the browser's per-origin limit is unchanged.
+#[derive(Clone, Copy)]
+pub struct Http1Limits {
+    pub max_per_origin: usize,
+    pub queue_timeout: Duration,
+    /// Called only when all slots were occupied, including on queue timeout.
+    pub on_wait: Option<fn(Duration)>,
+}
+
 /// Builder for a [`Client`], created with [`Client::builder`].
 pub struct ClientBuilder {
     profile: BrowserProfile,
@@ -108,6 +118,7 @@ pub struct ClientBuilder {
     max_redirects: u32,
     cookie_jar: bool,
     connection_pool: bool,
+    http1_limits: Option<Http1Limits>,
     session_resumption: bool,
     local_address: Option<IpAddr>,
     on_request: Option<OnRequestHook>,
@@ -234,6 +245,7 @@ impl ClientBuilder {
             max_redirects: 10,
             cookie_jar: true,
             connection_pool: true,
+            http1_limits: None,
             session_resumption: true,
             local_address: None,
             on_request: None,
@@ -335,6 +347,13 @@ impl ClientBuilder {
     #[must_use]
     pub fn connection_pool(mut self, enabled: bool) -> Self {
         self.connection_pool = enabled;
+        self
+    }
+
+    /// Override the active HTTP/1 stream limit and cap the wait for a slot.
+    #[must_use]
+    pub fn http1_limits(mut self, limits: Http1Limits) -> Self {
+        self.http1_limits = Some(limits);
         self
     }
 
@@ -617,6 +636,7 @@ impl ClientBuilder {
                 .map_or_else(crate::dns::NativeHttpsResolver::shared, Arc::new),
             h2_builder,
             pool,
+            http1_limits: self.http1_limits,
             alt_svc: Arc::new(Mutex::new(alt_svc)),
             host_cache: Arc::new(Mutex::default()),
             quic_setup: OnceLock::new(),
@@ -663,6 +683,7 @@ pub struct Client {
     native_https_resolver: Arc<crate::dns::NativeHttpsResolver>,
     h2_builder: http2::client::Builder,
     pool: Arc<ConnectionPool>,
+    http1_limits: Option<Http1Limits>,
     alt_svc: Arc<Mutex<alt_svc::AltSvcCache>>,
     host_cache: Arc<Mutex<connection::HostCache>>,
     quic_setup: OnceLock<Arc<QuicSetup>>,

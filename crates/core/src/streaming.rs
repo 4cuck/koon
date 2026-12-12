@@ -2,6 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::client::ContentDecoder;
 use crate::client::body::{BodyStream, ResponseParts};
 use crate::error::{Error, Phase};
@@ -35,6 +37,7 @@ pub struct StreamingResponse {
     pub redirect: Option<crate::Redirect>,
     body: BodyStream,
     idle_timeout: Duration,
+    deadline: Instant,
     bytes_sent: u64,
     bytes_received: u64,
     total_received: Arc<AtomicU64>,
@@ -47,6 +50,7 @@ impl StreamingResponse {
         parts: ResponseParts,
         url: String,
         idle_timeout: Duration,
+        deadline: Instant,
         total_received: Arc<AtomicU64>,
         max_body: u64,
     ) -> Self {
@@ -62,6 +66,7 @@ impl StreamingResponse {
             redirect: None,
             body: parts.body,
             idle_timeout,
+            deadline,
             bytes_sent: parts.bytes_sent,
             bytes_received: parts.head_bytes,
             total_received,
@@ -95,13 +100,31 @@ impl StreamingResponse {
     /// [`Error::Timeout`] if no data arrives within the client's timeout; every error is in
     /// [`Phase::Body`].
     pub async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, Error>> {
-        let chunk = self.read_chunk().await;
+        self.read_chunk(None).await
+    }
+
+    /// For bounded collectors: never extend the request timeout on chunk arrival.
+    /// A caller can also carry an earlier deadline across multiple attempts.
+    pub async fn next_chunk_until(&mut self, deadline: Instant) -> Option<Result<Vec<u8>, Error>> {
+        self.read_chunk(Some(deadline.min(self.deadline))).await
+    }
+
+    async fn read_chunk(&mut self, deadline: Option<Instant>) -> Option<Result<Vec<u8>, Error>> {
+        let chunk = self.read_decoded_chunk(deadline).await;
         chunk.map(|chunk| chunk.map_err(|e| e.in_phase(Phase::Body)))
     }
 
-    async fn read_chunk(&mut self) -> Option<Result<Vec<u8>, Error>> {
+    async fn read_decoded_chunk(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Option<Result<Vec<u8>, Error>> {
         loop {
-            let chunk = match tokio::time::timeout(self.idle_timeout, self.body.next()).await {
+            let until = match deadline {
+                Some(end) if Instant::now() >= end => return Some(Err(Error::Timeout)),
+                Some(end) => end,
+                None => Instant::now() + self.idle_timeout,
+            };
+            let chunk = match tokio::time::timeout_at(until, self.body.next()).await {
                 Err(_) => return Some(Err(Error::Timeout)),
                 Ok(Err(e)) => return Some(Err(e)),
                 Ok(Ok(None)) => {
@@ -132,13 +155,12 @@ impl StreamingResponse {
     /// [`ClientBuilder::max_response_body`](crate::client::ClientBuilder::max_response_body) (past
     /// it, [`Error::ResponseTooLarge`]) whether or not [`decode_content()`](Self::decode_content)
     /// was called. The response stays available, e.g. for
-    /// [`bytes_received()`](Self::bytes_received). Errors ([`Error::Timeout`]) if no data arrives
-    /// within the client's timeout, or with whatever [`decode_content()`](Self::decode_content)
-    /// fails with.
+    /// [`bytes_received()`](Self::bytes_received). Unlike individual streaming reads this must
+    /// finish by the original request deadline, including time spent waiting for headers.
     pub async fn collect_body(&mut self) -> Result<Vec<u8>, Error> {
         let mut body = Vec::new();
         let mut total: u64 = 0;
-        while let Some(chunk) = self.next_chunk().await {
+        while let Some(chunk) = self.next_chunk_until(self.deadline).await {
             let chunk = chunk?;
             total += chunk.len() as u64;
             if total > self.max_body {
